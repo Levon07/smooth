@@ -78,6 +78,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
         // Without words on it, it says them when pointed at.
         s.tip = match i {
             Island::Ai if st.cfg.ai.detail == Detail::Rings => Some(s.detail.clone()),
+            Island::Memory | Island::Cpu | Island::Disk | Island::Network => Some(s.detail.clone()),
             Island::ShowDesktop => Some(s.label.clone()),
             _ => None,
         };
@@ -182,6 +183,18 @@ pub fn speed(v: f64) -> String {
     format!("{}{}", bytes(v as u64), tr("/s"))
 }
 
+fn short_speed(v: f64) -> String {
+    if v >= 1_000_000_000.0 {
+        format!("{:.1}G", v / 1_000_000_000.0)
+    } else if v >= 1_000_000.0 {
+        format!("{:.1}M", v / 1_000_000.0)
+    } else if v >= 1_000.0 {
+        format!("{:.0}K", v / 1_000.0)
+    } else {
+        "0K".into()
+    }
+}
+
 fn gauge(f: &mut Flow, v: f32, glyph: char) {
     let c = f.c;
     f.add(24.0, |ui, r| {
@@ -260,6 +273,94 @@ fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
     f.gap(5.0);
 }
 
+fn pill_color(c: &Palette, kind: Island, v: f32) -> Color {
+    match kind {
+        Island::Memory => Color::parse("#ffd153").unwrap_or(c.accent), // soft violet
+        Island::Cpu => Color::parse("#f64a4a").unwrap_or(c.accent),    // crisp cyan
+        Island::Disk => Color::parse("#8ff567").unwrap_or(c.warn),     // warm amber
+        _ => c.accent,
+    }
+}
+
+/// Samples a point on a stadium (fully rounded capsule) perimeter.
+/// `t` runs 0.0..1.0 clockwise starting from the **bottom center**,
+/// going left -> around left cap -> top center -> right cap -> bottom center.
+fn capsule_pt(r: Rect, t: f32) -> (f32, f32) {
+    let rad = r.h / 2.0;
+    let straight = (r.w - r.h).max(0.0);
+    let arc = std::f32::consts::PI * rad;
+    let perim = 2.0 * straight + 2.0 * arc;
+    let mut d = t.rem_euclid(1.0) * perim;
+
+    // 1. Bottom center -> bottom left
+    let half_s = straight / 2.0;
+    if d <= half_s {
+        return (r.cx() - d, r.bottom());
+    }
+    d -= half_s;
+    // 2. Left semicircle (bottom -> left -> top)
+    if d <= arc {
+        let a = std::f32::consts::FRAC_PI_2 + (d / arc) * std::f32::consts::PI;
+        return (r.x + rad + a.cos() * rad, r.cy() + a.sin() * rad);
+    }
+    d -= arc;
+    // 3. Top edge (left -> right)
+    if d <= straight {
+        return (r.x + rad + d, r.y);
+    }
+    d -= straight;
+    // 4. Right semicircle (top -> right -> bottom)
+    if d <= arc {
+        let a = -std::f32::consts::FRAC_PI_2 + (d / arc) * std::f32::consts::PI;
+        return (r.right() - rad + a.cos() * rad, r.cy() + a.sin() * rad);
+    }
+    d -= arc;
+    // 5. Bottom right -> bottom center
+    (r.right() - rad - d, r.bottom())
+}
+
+/// Draws a single inner-outline progress bar starting at bottom-center going clockwise.
+fn capsule_ring(ui: &mut Ui, r: Rect, v: f32, col: Color, track: Color) {
+    let inset = r.inset(3.5, 3.5);
+    let rad = inset.h / 2.0;
+    let perim = 2.0 * (inset.w - inset.h).max(0.0) + 2.0 * std::f32::consts::PI * rad;
+    let steps = (perim / 1.5).ceil() as usize;
+    let dot = 1.25;
+    let clamped = v.clamp(0.0, 1.0);
+    // Track
+    ui.p.stroke(inset, rad, dot * 2.0, track);
+    // Active arc
+    let lit = (steps as f32 * clamped).round() as usize;
+    for i in 0..lit {
+        let (px, py) = capsule_pt(inset, i as f32 / steps as f32);
+        ui.p.circle(px, py, dot, col);
+    }
+}
+
+/// Draws TWO opposite inner-outline progress bars that both start at bottom-center
+/// and race up each side to meet at top-center (`left_v` = download, `right_v` = upload).
+fn capsule_split_ring(ui: &mut Ui, r: Rect, left_v: f32, right_v: f32, left_col: Color, right_col: Color, track: Color) {
+    let inset = r.inset(3.5, 3.5);
+    let rad = inset.h / 2.0;
+    let perim = 2.0 * (inset.w - inset.h).max(0.0) + 2.0 * std::f32::consts::PI * rad;
+    let half_steps = (perim / 3.0).ceil() as usize;
+    let dot = 1.25;
+    ui.p.stroke(inset, rad, dot * 2.0, track);
+    // Left side: t goes 0.0 -> 0.5 (bottom center -> left cap -> top center)
+    let left_lit = (half_steps as f32 * left_v.clamp(0.0, 1.0)).round() as usize;
+    for i in 0..left_lit {
+        let t = 0.5 * (i as f32 / half_steps as f32);
+        let (px, py) = capsule_pt(inset, t);
+        ui.p.circle(px, py, dot, left_col);
+    }
+    // Right side: t goes 1.0 -> 0.5 (bottom center -> right cap -> top center)
+    let right_lit = (half_steps as f32 * right_v.clamp(0.0, 1.0)).round() as usize;
+    for i in 0..right_lit {
+        let t = 1.0 - 0.5 * (i as f32 / half_steps as f32);
+        let (px, py) = capsule_pt(inset, t);
+        ui.p.circle(px, py, dot, right_col);
+    }
+}
 fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     let c = f.c;
     let day = Date::of(st.now);
@@ -321,56 +422,57 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         }
         _ => {}
     }
-    f.gap(10.0);
     match i {
         Island::Memory => {
             let s = &st.stats;
             let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
-            gauge(f, v, g::MEMORY);
-            f.gap(8.0);
-            f.sized(&percent(v), "88%", 13.0, 600, c.text);
-            f.gap(6.0);
-            f.sized(&bytes(s.mem_used), &bytes(s.mem_total), 12.5, 400, c.dim);
+            let txt = percent(v);
+            let w = (f.sh.measure(&txt, 12.5, 600, None).0.max(f.sh.measure("100%", 12.5, 600, None).0) + 24.0).ceil();
+            return f.add(w, |ui, r| {
+                capsule_ring(ui, r, st.disp_mem, pill_color(&c, Island::Memory, v), load_track(&c, v));
+                ui.center(&txt, r, 12.5, 600, c.text);
+            });
         }
         Island::Cpu => {
             let v = st.stats.cpu;
-            f.icon(g::CPU, 15.0, c.dim);
-            f.gap(7.0);
-            f.sized(&percent(v), "88%", 13.0, 600, c.text);
-            f.gap(8.0);
-            f.add(52.0, |ui, r| {
-                let mut h: Vec<f32> = st.cpu.iter().copied().collect();
-                while h.len() < 30 {
-                    h.insert(0, 0.0);
-                }
-                ui.p.chart(rect(r.x, 11.0, r.w, r.h - 22.0), &h[h.len() - 30..], 1.6, load_color(&c, v), true);
+            let txt = percent(v);
+            let w = (f.sh.measure(&txt, 12.5, 600, None).0.max(f.sh.measure("100%", 12.5, 600, None).0) + 24.0).ceil();
+            return f.add(w, |ui, r| {
+                capsule_ring(ui, r, st.disp_cpu, pill_color(&c, Island::Cpu, v), load_track(&c, v));
+                ui.center(&txt, r, 12.5, 600, c.text);
             });
         }
         Island::Disk => {
             let d = st.stats.disks.first().cloned().unwrap_or_default();
-            match st.cfg.bar.disk {
+            let (v, txt) = match st.cfg.bar.disk {
                 DiskShows::Free => {
-                    let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
-                    gauge(f, v, g::DISK);
-                    f.gap(8.0);
-                    f.text(&bytes(d.free), 13.0, 600, c.text);
-                    f.gap(5.0);
-                    f.text(tr("free"), 12.5, 400, c.dim);
+                    let used = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
+                    (used, bytes(d.free))
                 }
-                DiskShows::Activity => {
-                    gauge(f, d.busy, g::DISK);
-                    f.gap(8.0);
-                    f.sized(&percent(d.busy), "88%", 13.0, 600, c.text);
-                }
-            }
+                DiskShows::Activity => (d.busy, percent(d.busy)),
+            };
+            let w = (f.sh.measure(&txt, 12.0, 600, None).0.max(f.sh.measure("100%", 12.0, 600, None).0) + 24.0).ceil();
+            return f.add(w, |ui, r| {
+                capsule_ring(ui, r, st.disp_disk, pill_color(&c, Island::Disk, v), load_track(&c, v));
+                ui.center(&txt, r, 12.0, 600, c.text);
+            });
         }
         Island::Network => {
-            for (glyph, v) in [('↓', st.stats.down), ('↑', st.stats.up)] {
-                f.text(&glyph.to_string(), 13.0, 600, c.accent);
-                f.gap(4.0);
-                f.sized(&speed(v), "88.8 MB/s", 12.5, 400, c.text);
-                f.gap(if glyph == '↓' { 8.0 } else { 0.0 });
-            }
+            let down_s = format!("↓{}", short_speed(st.stats.down));
+            let up_s = format!("↑{}", short_speed(st.stats.up));
+            let gap = 8.0;
+            let dw = f.sh.measure(&down_s, 11.5, 600, None).0.ceil();
+            let uw = f.sh.measure(&up_s, 11.5, 600, None).0.ceil();
+            // Keep a modest minimum width so it doesn't twitch too much,
+            // while pulling the numbers neatly toward the center.
+            let content_w = dw + gap + uw;
+            let w = (content_w.max(76.0) + 26.0).ceil();
+            return f.add(w, |ui, r| {
+                capsule_split_ring(ui, r, st.disp_down, st.disp_up, c.accent, c.good, c.track);
+                let x = r.cx() - content_w / 2.0;
+                ui.text(&down_s, rect(x, r.y, dw, r.h), 11.5, 600, c.text);
+                ui.text(&up_s, rect(x + dw + gap, r.y, uw, r.h), 11.5, 600, c.text);
+            });
         }
         Island::Ai => {
             let mut any = false;

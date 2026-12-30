@@ -439,6 +439,11 @@ pub struct State {
     pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
+    pub disp_cpu: f32,
+    pub disp_mem: f32,
+    pub disp_disk: f32,
+    pub disp_down: f32,
+    pub disp_up: f32,
 }
 
 impl State {
@@ -522,6 +527,11 @@ impl State {
             main: 0,
             claude_ready: false,
             autostart: false,
+            disp_cpu: 0.0,
+            disp_mem: 0.0,
+            disp_disk: 0.0,
+            disp_down: 0.0,
+            disp_up: 0.0,
         }
     }
     pub fn today(&self) -> Date {

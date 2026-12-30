@@ -34,24 +34,32 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
 
     // Protect Apps and Status (time/battery): drop non-fixed widgets furthest from Pill first
     // before ever compressing Apps.
+    let max_w = ctx.w - MARGIN * 2.0;
     loop {
         let total: f32 = items.iter().map(|i| i.w + GAP).sum::<f32>() - GAP;
-        let max_w = ctx.w - MARGIN * 2.0;
         if total <= max_w {
-            ctx.apps = n;
             break;
         }
-        let far = |i: &Item<Island>| order.iter().position(|o| *o == i.kind).unwrap_or(mid).abs_diff(mid);
-        if let Some(out) = items.iter().filter(|i| !i.kind.fixed()).max_by_key(|i| far(i)).map(|i| i.kind) {
-            items.retain(|i| i.kind != out);
-        } else {
-            // Only fixed islands remain (Apps, Pill, Status) — only now allow Apps to compress.
-            let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + GAP).sum();
-            let (least, room) = (10.0 + bar::SLOT, max_w - others);
-            ctx.apps = fit_apps(n, bar::SLOT, least, room);
-            for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
-                i.w = bar::size(st, sh, *ctx, Island::Apps).0;
+        // First shrink Apps down to its minimum (shows the "..." More apps button)
+        // before dropping any other pills.
+        let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + GAP).sum();
+        let least = 10.0 + bar::SLOT;
+        let room = max_w - others;
+        if room >= least && ctx.apps > 0 {
+            let fitted = fit_apps(n, bar::SLOT, least, room);
+            if fitted < ctx.apps {
+                ctx.apps = fitted;
+                for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
+                    i.w = bar::size(st, sh, *ctx, Island::Apps).0;
+                }
+                continue;
             }
+        }
+        // Only if shrinking Apps isn't enough, drop non-fixed pills cleanly from the right
+        // (not by distance to Pill, which caused glitching when reordering).
+        if let Some(pos) = items.iter().rposition(|i| !i.kind.fixed()) {
+            items.remove(pos);
+        } else {
             break;
         }
     }
@@ -64,33 +72,45 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     let mut placed = if st.cfg.bar.center_apps {
         if let Some(ai) = items.iter().position(|i| i.kind == Island::Apps) {
             let apps = items[ai];
-            let apps_x = ((ctx.w - apps.w) / 2.0).round().clamp(MARGIN, (ctx.w - MARGIN - apps.w).max(MARGIN));
-            let mut out = Vec::with_capacity(items.len());
+            let apps_x = ((ctx.w - apps.w) / 2.0).round();
 
-            // Pack islands before Apps tightly to the left of it.
-            let mut x = apps_x;
-            for item in items[..ai].iter().rev() {
-                x -= GAP + item.w;
-                if x < MARGIN {
-                    if item.kind.fixed() {
-                        out.insert(0, Placed { kind: item.kind, x: MARGIN, w: item.w });
-                    }
-                    continue;
+            // Left side: trim excess non-fixed pills only if they exceed MARGIN..apps_x.
+            let mut left: Vec<Item<Island>> = items[..ai].to_vec();
+            loop {
+                let lw: f32 = left.iter().map(|i| i.w + GAP).sum();
+                if apps_x - lw >= MARGIN {
+                    break;
                 }
-                out.insert(0, Placed { kind: item.kind, x, w: item.w });
+                if let Some(pos) = left.iter().position(|i| !i.kind.fixed()) {
+                    left.remove(pos);
+                } else {
+                    break;
+                }
             }
 
-            out.push(Placed { kind: apps.kind, x: apps_x, w: apps.w });
-
-            // Pack islands after Apps tightly to the right of it.
-            let mut x = apps_x + apps.w + GAP;
-            for item in &items[ai + 1..] {
-                if x + item.w > ctx.w - MARGIN {
-                    if item.kind.fixed() {
-                        out.push(Placed { kind: item.kind, x: (ctx.w - MARGIN - item.w).max(MARGIN), w: item.w });
-                    }
-                    continue;
+            // Right side: trim excess non-fixed pills only if they exceed apps_x+apps.w..ctx.w-MARGIN.
+            let mut right: Vec<Item<Island>> = items[ai + 1..].to_vec();
+            loop {
+                let rw: f32 = right.iter().map(|i| i.w + GAP).sum();
+                if apps_x + apps.w + rw <= ctx.w - MARGIN {
+                    break;
                 }
+                if let Some(pos) = right.iter().rposition(|i| !i.kind.fixed()) {
+                    right.remove(pos);
+                } else {
+                    break;
+                }
+            }
+
+            let mut out = Vec::with_capacity(left.len() + 1 + right.len());
+            let mut x = apps_x;
+            for item in left.iter().rev() {
+                x -= GAP + item.w;
+                out.insert(0, Placed { kind: item.kind, x, w: item.w });
+            }
+            out.push(Placed { kind: apps.kind, x: apps_x, w: apps.w });
+            let mut x = apps_x + apps.w + GAP;
+            for item in &right {
                 out.push(Placed { kind: item.kind, x, w: item.w });
                 x += item.w + GAP;
             }
@@ -101,7 +121,6 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     } else {
         row(&items, ctx.w, GAP)
     };
-
     let corner = corner.filter(|c| {
         let room = placed.last().is_none_or(|p| p.x + p.w + GAP <= c.x);
         if !room && !st.cfg.bar.center_apps {

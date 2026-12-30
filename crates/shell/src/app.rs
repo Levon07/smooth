@@ -85,6 +85,7 @@ pub enum Tick {
     TrayMenu,
     /// Activate an app window when a file is dragged and hovered over its icon.
     DragHover,
+    Ease,
 }
 
 struct TrayMenu {
@@ -732,6 +733,37 @@ impl App {
                     }
                 }
             }
+            Tick::Ease => {
+                let mut moving = false;
+                let mut ease = |cur: &mut f32, target: f32| {
+                    let diff = target - *cur;
+                    if diff.abs() < 0.002 {
+                        *cur = target;
+                    } else {
+                        *cur += diff * 0.16;
+                        moving = true;
+                    }
+                };
+                let s = &self.st.stats;
+                let target_mem = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
+                let target_disk = s.disks.first().map_or(0.0, |d| match self.st.cfg.bar.disk {
+                    smooth_core::config::DiskShows::Free if d.total > 0 => 1.0 - d.free as f32 / d.total as f32,
+                    smooth_core::config::DiskShows::Free => 0.0,
+                    smooth_core::config::DiskShows::Activity => d.busy,
+                });
+                let scale_net = |bps: f64| ((bps / 10_000_000.0).sqrt() as f32).clamp(0.0, 1.0);
+
+                ease(&mut self.st.disp_cpu, s.cpu);
+                ease(&mut self.st.disp_mem, target_mem);
+                ease(&mut self.st.disp_disk, target_disk);
+                ease(&mut self.st.disp_down, scale_net(s.down));
+                ease(&mut self.st.disp_up, scale_net(s.up));
+
+                if moving {
+                    self.dirty |= topic::STATS;
+                    self.after(Tick::Ease, 16);
+                }
+            }
         }
     }
 
@@ -1064,7 +1096,7 @@ impl App {
                     }
                 }
                 self.dirty |= topic::STATS;
-                self.dirty |= topic::STATS;
+                self.after(Tick::Ease, 16);
             }
             Msg::Copied(c) => self.copied(c),
             Msg::Dragged => self.drag_on(),
